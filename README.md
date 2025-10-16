@@ -297,3 +297,4 @@ Para soporte técnico o preguntas, contactar al equipo de desarrollo o crear un 
 
 **Desarrollado para la I.E. N.° 32004 San Pedro**  
 *Sistema de Análisis Emocional en Entornos Educativos*
+

@@ -16,9 +16,134 @@ class EmotionStorageService:
         self.buffer_size = 10  # Guardar cada 10 detecciones
         self.buffer_timeout = 30  # O guardar cada 30 segundos
         
-    async def initialize(self):
+        # Sistema de agregación cada 30 segundos (modo prueba)
+        self.emotion_counts = {
+            "enojo": 0, "tristeza": 0, "asco": 0,
+            "miedo": 0, "felicidad": 0, "sorpresa": 0, "neutral": 0
+        }
+        self.total_detections = 0
+        self.window_start = None
+        self.window_minutes = 0.5  # 30 segundos para pruebas
+        
+    def initialize(self):
         """Inicializa la conexión a la base de datos"""
-        self.db = await get_database()
+        try:
+            from pymongo import MongoClient
+            from app.config.settings import settings
+            
+            client = MongoClient(settings.mongodb_url)
+            self.db = client[settings.database_name]
+            
+            # Probar conexión
+            client.admin.command('ping')
+            logger.info("Conexión a base de datos inicializada correctamente")
+        except Exception as e:
+            logger.error(f"Error inicializando base de datos: {e}")
+            self.db = None
+    
+    def start_aggregation_window(self):
+        """Inicia una nueva ventana de agregación de 30 segundos (modo prueba)"""
+        old_detections = self.total_detections
+        self.window_start = datetime.utcnow()
+        self.emotion_counts = {
+            "enojo": 0, "tristeza": 0, "asco": 0,
+            "miedo": 0, "felicidad": 0, "sorpresa": 0, "neutral": 0
+        }
+        self.total_detections = 0
+        logger.info(f"🔄 Nueva ventana iniciada - Anterior: {old_detections} detecciones - Nueva: {self.total_detections}")
+    
+    def add_emotion_to_aggregation(self, emotion: str, confidence: float):
+        """
+        Agrega una emoción a la ventana de agregación actual
+        
+        Args:
+            emotion: Emoción detectada
+            confidence: Nivel de confianza (0-1)
+        """
+        # Las emociones ya vienen en español del emotion_classifier
+        # Inicializar contador si no existe
+        if emotion not in self.emotion_counts:
+            self.emotion_counts[emotion] = 0
+        
+        self.emotion_counts[emotion] += confidence
+        self.total_detections += 1
+        
+        logger.debug(f"Emoción agregada: {emotion} ({confidence:.2f}) - Total: {self.total_detections}")
+    
+    def should_save_aggregation(self) -> bool:
+        """Verifica si debe guardar la agregación (cada 30 segundos para pruebas)"""
+        if not self.window_start:
+            logger.debug("No hay ventana iniciada")
+            return False
+        
+        time_elapsed = (datetime.utcnow() - self.window_start).total_seconds()
+        should_save = time_elapsed >= (self.window_minutes * 60)
+        
+        # Log cada 10 segundos para monitoreo
+        if int(time_elapsed) % 10 == 0 and time_elapsed > 0:
+            logger.info(f"Tiempo transcurrido: {time_elapsed:.1f}s - Detecciones: {self.total_detections} - Debe guardar: {should_save}")
+        
+        if should_save:
+            logger.info(f"⏰ Tiempo para guardar: {time_elapsed:.1f}s - Detecciones: {self.total_detections}")
+        
+        return should_save
+    
+    def save_emotion_aggregation(self, session_id: str):
+        """
+        Guarda la agregación de emociones de 30 segundos en la base de datos (modo prueba)
+        
+        Args:
+            session_id: ID de la sesión
+        """
+        logger.info(f"Iniciando guardado de agregación - Detecciones: {self.total_detections}, DB: {self.db is not None}")
+        
+        if self.db is None:
+            logger.info("Inicializando conexión a base de datos...")
+            self.initialize()
+        
+        if self.total_detections == 0:
+            logger.info("No hay detecciones para guardar en esta ventana")
+            return
+        
+        try:
+            # Calcular promedios y convertir a float de Python
+            emotion_averages = {}
+            for emotion, total_confidence in self.emotion_counts.items():
+                # Convertir numpy.float32 a float de Python para MongoDB
+                average = (total_confidence / self.total_detections) * 100
+                emotion_averages[emotion] = float(average)
+            
+            # Crear documento de agregación
+            from bson import ObjectId
+            aggregation_doc = {
+                "session_id": ObjectId(session_id),
+                "timestamp": datetime.utcnow(),
+                "window_start": self.window_start,
+                "window_duration_minutes": float(self.window_minutes),
+                "total_detections": int(self.total_detections),
+                "emotion_averages": emotion_averages,
+                "type": "30sec_aggregation"
+            }
+            
+            # Guardar en base de datos
+            if self.db is not None:
+                logger.info(f"Guardando en MongoDB: {aggregation_doc}")
+                result = self.db.emotion_metrics.insert_one(aggregation_doc)
+                logger.info(f"✅ Guardada agregación de 30 segundos: {self.total_detections} detecciones - ID: {result.inserted_id}")
+                
+                # Reiniciar ventana
+                self.start_aggregation_window()
+            else:
+                logger.error("❌ Base de datos no inicializada - no se puede guardar")
+            
+        except Exception as e:
+            logger.error(f"❌ Error guardando agregación de emociones: {e}")
+            import traceback
+            traceback.print_exc()
+        finally:
+            # SIEMPRE reiniciar ventana, incluso si hay error
+            logger.info("🔄 Reiniciando ventana de agregación...")
+            self.start_aggregation_window()
         
     async def save_emotion_detection(
         self, 

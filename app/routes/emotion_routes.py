@@ -211,10 +211,14 @@ def camera_worker():
         
         # Contador para guardar datos cada cierto tiempo
         frame_count = 0
-        emotion_counts = {
-            "enojo": 0, "tristeza": 0, "asco": 0, "miedo": 0,
-            "felicidad": 0, "sorpresa": 0, "neutral": 0
-        }
+        
+        # Inicializar ventana de agregación de 30 segundos
+        logger.info("🚀 Iniciando sistema de agregación de emociones...")
+        emotion_storage.start_aggregation_window()
+        
+        # Inicializar conexión a base de datos
+        logger.info("🔗 Inicializando conexión a base de datos...")
+        emotion_storage.initialize()
         
         while camera_active and not camera_stop_event.is_set():
             ret, frame = current_cap.read()
@@ -245,34 +249,12 @@ def camera_worker():
                     # Clasificar emoción con DeepFace
                     emotion, emotion_confidence = emotion_classifier.classify_emotion(face_roi)
                     
-                    # Contar emociones para estadísticas
-                    if emotion in emotion_counts:
-                        emotion_counts[emotion] += 1
-                    
-                    # Guardar detección individual si hay sesión activa
+                    # Agregar emoción al sistema de agregación de 30 segundos
                     if current_session_id:
-                        try:
-                            # Ejecutar de forma asíncrona en un nuevo loop
-                            loop = asyncio.new_event_loop()
-                            asyncio.set_event_loop(loop)
-                            loop.run_until_complete(
-                                emotion_storage.save_emotion_detection(
-                                    session_id=current_session_id,
-                                    emotion=emotion,
-                                    confidence=emotion_confidence,
-                                    face_count=len(faces),
-                                    metadata={
-                                        "yolo_confidence": confidence,
-                                        "frame_count": frame_count,
-                                        "timestamp": datetime.utcnow().isoformat()
-                                    }
-                                )
-                            )
-                            loop.close()
-                        except Exception as e:
-                            logger.error(f"Error guardando detección: {e}")
+                        emotion_storage.add_emotion_to_aggregation(emotion, emotion_confidence)
+                        logger.debug(f"Emoción agregada: {emotion} ({emotion_confidence:.2f}) - Total: {emotion_storage.total_detections}")
                     
-                    # Definir colores según la emoción
+                    # Definir colores según la emoción (emociones en español)
                     color_map = {
                         "enojo": (0, 0, 255),            # Rojo
                         "tristeza": (255, 0, 0),         # Azul
@@ -311,25 +293,20 @@ def camera_worker():
                 cv2.putText(frame, "Position your face in front of the camera", (10, 130), 
                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
             
-            # Guardar estadísticas agregadas cada 30 frames (aproximadamente 1 segundo)
-            if frame_count % 30 == 0 and current_session_id and sum(emotion_counts.values()) > 0:
+            # Verificar si debe guardar agregación cada 30 segundos
+            if current_session_id and emotion_storage.should_save_aggregation():
+                logger.info(f"💾 Guardando agregación - Detecciones: {emotion_storage.total_detections}")
                 try:
-                    loop = asyncio.new_event_loop()
-                    asyncio.set_event_loop(loop)
-                    loop.run_until_complete(
-                        emotion_storage.save_aggregated_emotions(
-                            session_id=current_session_id,
-                            emotion_counts=emotion_counts.copy(),
-                            total_detections=sum(emotion_counts.values()),
-                            time_window_minutes=1
-                        )
-                    )
-                    loop.close()
-                    
-                    # Resetear contadores
-                    emotion_counts = {emotion: 0 for emotion in emotion_counts}
+                    emotion_storage.save_emotion_aggregation(current_session_id)
+                    logger.info("✅ Agregación guardada exitosamente")
                 except Exception as e:
-                    logger.error(f"Error guardando estadísticas agregadas: {e}")
+                    logger.error(f"❌ Error guardando agregación de 30 segundos: {e}")
+                    import traceback
+                    traceback.print_exc()
+            elif not current_session_id:
+                # Log cada 100 frames si no hay sesión activa
+                if frame_count % 100 == 0:
+                    logger.warning("⚠️ No hay sesión activa - Los datos no se están guardando")
             
             # Almacenar frame para el stream
             global current_frame
@@ -495,11 +472,14 @@ async def create_session(session_data: dict):
     """
     global current_session_id
     
+    logger.info(f"📝 Creando sesión con datos: {session_data}")
+    
     try:
         if not current_session_id:
             # Crear nueva sesión
-            session_id = f"session_{int(datetime.utcnow().timestamp())}"
-            current_session_id = session_id
+            from bson import ObjectId
+            session_id = ObjectId()
+            current_session_id = str(session_id)
             
             # Guardar sesión en la base de datos
             db = await get_database()
@@ -516,8 +496,10 @@ async def create_session(session_data: dict):
             
             await db.sessions.insert_one(session_doc)
             
+            logger.info(f"✅ Sesión creada exitosamente: {current_session_id}")
+            
             return {
-                "session_id": session_id,
+                "session_id": str(session_id),
                 "message": "Sesión creada correctamente",
                 "status": "active"
             }
@@ -591,52 +573,50 @@ async def get_current_stats():
         if not active_session:
             # Si no hay sesión activa, devolver estadísticas vacías
             return {
-                "frustracion": 0,
-                "tristeza": 0,
                 "enojo": 0,
-                "desmotivacion": 0,
-                "atencion_baja": 0,
+                "tristeza": 0,
+                "asco": 0,
+                "miedo": 0,
+                "felicidad": 0,
+                "sorpresa": 0,
+                "neutral": 0,
                 "total_detections": 0,
                 "active_session": None
             }
         
-        # Obtener métricas de la última hora
-        from datetime import datetime, timedelta
-        one_hour_ago = datetime.utcnow() - timedelta(hours=1)
-        
-        metrics = await db.emotion_metrics.find(
+        # Obtener la agregación más reciente de 30 segundos (modo prueba)
+        latest_aggregation = await db.emotion_metrics.find_one(
             {
                 "session_id": active_session["_id"],
-                "timestamp": {"$gte": one_hour_ago}
-            }
-        ).to_list(length=100)
+                "type": "30sec_aggregation"
+            },
+            sort=[("timestamp", -1)]
+        )
         
-        # Calcular promedios
-        if metrics:
-            total_frustracion = sum(m["emotion_distribution"]["frustracion"] for m in metrics)
-            total_tristeza = sum(m["emotion_distribution"]["tristeza"] for m in metrics)
-            total_enojo = sum(m["emotion_distribution"]["enojo"] for m in metrics)
-            total_desmotivacion = sum(m["emotion_distribution"]["desmotivacion"] for m in metrics)
-            total_atencion_baja = sum(m["emotion_distribution"]["atencion_baja"] for m in metrics)
-            
-            count = len(metrics)
-            
+        # Si hay agregación reciente, usar esos datos
+        if latest_aggregation and "emotion_averages" in latest_aggregation:
+            emotion_averages = latest_aggregation["emotion_averages"]
             return {
-                "frustracion": int(total_frustracion / count * 100),
-                "tristeza": int(total_tristeza / count * 100),
-                "enojo": int(total_enojo / count * 100),
-                "desmotivacion": int(total_desmotivacion / count * 100),
-                "atencion_baja": int(total_atencion_baja / count * 100),
-                "total_detections": count,
-                "active_session": str(active_session["_id"])
+                "enojo": int(emotion_averages.get("enojo", 0)),
+                "tristeza": int(emotion_averages.get("tristeza", 0)),
+                "asco": int(emotion_averages.get("asco", 0)),
+                "miedo": int(emotion_averages.get("miedo", 0)),
+                "felicidad": int(emotion_averages.get("felicidad", 0)),
+                "sorpresa": int(emotion_averages.get("sorpresa", 0)),
+                "neutral": int(emotion_averages.get("neutral", 0)),
+                "total_detections": latest_aggregation.get("total_detections", 0),
+                "active_session": str(active_session["_id"]),
+                "last_update": latest_aggregation.get("timestamp")
             }
         else:
             return {
-                "frustracion": 0,
-                "tristeza": 0,
                 "enojo": 0,
-                "desmotivacion": 0,
-                "atencion_baja": 0,
+                "tristeza": 0,
+                "asco": 0,
+                "miedo": 0,
+                "felicidad": 0,
+                "sorpresa": 0,
+                "neutral": 0,
                 "total_detections": 0,
                 "active_session": str(active_session["_id"])
             }
@@ -644,11 +624,13 @@ async def get_current_stats():
     except Exception as e:
         logger.error(f"Error obteniendo estadísticas actuales: {e}")
         return {
-            "frustracion": 0,
-            "tristeza": 0,
             "enojo": 0,
-            "desmotivacion": 0,
-            "atencion_baja": 0,
+            "tristeza": 0,
+            "asco": 0,
+            "miedo": 0,
+            "felicidad": 0,
+            "sorpresa": 0,
+            "neutral": 0,
             "total_detections": 0,
             "active_session": None
         }
